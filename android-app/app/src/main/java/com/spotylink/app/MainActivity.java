@@ -1,12 +1,14 @@
 package com.spotylink.app;
 
 import android.Manifest;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -23,9 +25,14 @@ import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 public class MainActivity extends AppCompatActivity implements MusicService.PlaybackListener {
@@ -34,8 +41,10 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
     private static final int PERMISSION_REQUEST_CODE = 3001;
 
     private WebView webView;
+    private WebAppInterface webAppInterface;
     private MusicService musicService;
     private boolean isBound = false;
+    private String pendingImportPlaylistId = "downloads";
 
     private final ServiceConnection serviceConnection = new ServiceConnection() {
         @Override
@@ -57,29 +66,25 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Inicia e vincula o serviço de áudio em segundo plano
         Intent serviceIntent = new Intent(this, MusicService.class);
         startService(serviceIntent);
         bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE);
 
-        // Inicializa o WebView
         webView = new WebView(this);
         setContentView(webView);
 
+        webAppInterface = new WebAppInterface(this);
         setupWebView();
         checkPermissions();
 
-        // Inicializa o motor nativo yt-dlp e ffmpeg em segundo plano
         new Thread(() -> {
             try {
-                com.yausername.youtubedl_android.YoutubeDL.getInstance().init(getApplicationContext());
-                com.yausername.ffmpeg.FFmpeg.getInstance().init(getApplicationContext());
+                WebAppInterface.ensureEngineInitialized(getApplicationContext());
             } catch (Exception e) {
                 e.printStackTrace();
             }
         }).start();
 
-        // Carrega o aplicativo nativamente do pacote de assets (sem localhost!)
         webView.loadUrl("file:///android_asset/index.html");
     }
 
@@ -97,7 +102,7 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
 
         webView.setWebViewClient(new WebViewClient());
         webView.setWebChromeClient(new WebChromeClient());
-        webView.addJavascriptInterface(new WebAppInterface(this), "Android");
+        webView.addJavascriptInterface(webAppInterface, "Android");
         webView.setBackgroundColor(0xFF121212);
     }
 
@@ -112,57 +117,107 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
         }
     }
 
-    public void openAudioPicker() {
+    public void openAudioPicker(String targetPlaylistId) {
+        this.pendingImportPlaylistId = (targetPlaylistId != null && !targetPlaylistId.isEmpty())
+                ? targetPlaylistId : "downloads";
         Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
         intent.setType("audio/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        startActivityForResult(Intent.createChooser(intent, "Selecione uma música"), PICK_AUDIO_REQUEST);
+        startActivityForResult(Intent.createChooser(intent, "Selecione uma ou mais músicas"), PICK_AUDIO_REQUEST);
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == PICK_AUDIO_REQUEST && resultCode == RESULT_OK && data != null) {
-            Uri uri = data.getData();
-            if (uri != null) {
-                importLocalAudioFile(uri);
+            List<Uri> uris = new ArrayList<>();
+            ClipData clip = data.getClipData();
+            if (clip != null) {
+                for (int i = 0; i < clip.getItemCount(); i++) {
+                    Uri u = clip.getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
+                }
+            } else if (data.getData() != null) {
+                uris.add(data.getData());
+            }
+
+            if (!uris.isEmpty()) {
+                final String targetPl = pendingImportPlaylistId;
+                Toast.makeText(this, "Importando " + uris.size() + " música(s)...", Toast.LENGTH_SHORT).show();
+                new Thread(() -> {
+                    for (Uri uri : uris) {
+                        importLocalAudioFile(uri, targetPl);
+                    }
+                }).start();
             }
         }
     }
 
-    private void importLocalAudioFile(Uri uri) {
+    private void importLocalAudioFile(Uri uri, String targetPlaylistId) {
         try {
-            String fileName = "Música Importada";
+            String originalName = "Música Importada";
+            String ext = ".mp3";
             String artist = "SpotyLink";
+            String duration = "";
+
             Cursor cursor = getContentResolver().query(uri, null, null, null, null);
             if (cursor != null) {
                 int nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                 if (cursor.moveToFirst() && nameIndex != -1) {
-                    fileName = cursor.getString(nameIndex);
+                    originalName = cursor.getString(nameIndex);
                 }
                 cursor.close();
             }
 
-            if (fileName.contains(".")) {
-                fileName = fileName.substring(0, fileName.lastIndexOf('.'));
+            String fileName = originalName;
+            int dotIdx = originalName.lastIndexOf('.');
+            if (dotIdx > 0) {
+                String candidateExt = originalName.substring(dotIdx).toLowerCase(Locale.ROOT);
+                if (candidateExt.matches("\\.(mp3|m4a|aac|ogg|opus|webm|wav|flac)")) {
+                    ext = candidateExt;
+                }
+                fileName = originalName.substring(0, dotIdx);
+            } else {
+                String mime = getContentResolver().getType(uri);
+                if (mime != null) {
+                    if (mime.contains("mp4") || mime.contains("m4a") || mime.contains("aac")) ext = ".m4a";
+                    else if (mime.contains("ogg") || mime.contains("opus")) ext = ".ogg";
+                    else if (mime.contains("wav")) ext = ".wav";
+                    else if (mime.contains("flac")) ext = ".flac";
+                }
             }
 
+            String trackId = UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            File dir = new File(getFilesDir(), "downloads");
+            if (!dir.exists()) dir.mkdirs();
+            File coversDir = new File(getFilesDir(), "covers");
+            if (!coversDir.exists()) coversDir.mkdirs();
+
+            String savedCoverPath = "";
             try {
-                android.media.MediaMetadataRetriever mmr = new android.media.MediaMetadataRetriever();
+                MediaMetadataRetriever mmr = new MediaMetadataRetriever();
                 mmr.setDataSource(this, uri);
-                String metaTitle = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_TITLE);
-                String metaArtist = mmr.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_ARTIST);
+                String metaTitle = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_TITLE);
+                String metaArtist = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST);
+                String metaDur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                 if (metaTitle != null && !metaTitle.trim().isEmpty()) fileName = metaTitle.trim();
                 if (metaArtist != null && !metaArtist.trim().isEmpty()) artist = metaArtist.trim();
+                if (metaDur != null && !metaDur.trim().isEmpty()) {
+                    duration = WebAppInterface.formatDurationMs(Long.parseLong(metaDur.trim()));
+                }
+                byte[] embeddedArt = mmr.getEmbeddedPicture();
+                if (embeddedArt != null && embeddedArt.length > 0) {
+                    File covFile = new File(coversDir, trackId + ".jpg");
+                    FileOutputStream cfos = new FileOutputStream(covFile);
+                    cfos.write(embeddedArt);
+                    cfos.close();
+                    savedCoverPath = covFile.getAbsolutePath();
+                }
                 mmr.release();
             } catch (Exception ignored) {}
 
-            File dir = new File(getFilesDir(), "downloads");
-            if (!dir.exists()) dir.mkdirs();
-
-            String trackId = UUID.randomUUID().toString().substring(0, 10);
-            File dest = new File(dir, trackId + ".mp3");
-
+            File dest = new File(dir, trackId + ext);
             InputStream is = getContentResolver().openInputStream(uri);
             FileOutputStream fos = new FileOutputStream(dest);
             byte[] buf = new byte[8192];
@@ -170,17 +225,27 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
             while ((len = is.read(buf)) != -1) {
                 fos.write(buf, 0, len);
             }
+            fos.flush();
             fos.close();
             is.close();
 
-            Toast.makeText(this, "Música importada!", Toast.LENGTH_SHORT).show();
+            JSONObject trackObj = new JSONObject();
+            trackObj.put("id", trackId);
+            trackObj.put("title", fileName);
+            trackObj.put("artist", artist);
+            trackObj.put("duration", duration);
+            trackObj.put("audioPath", dest.getAbsolutePath());
+            trackObj.put("coverPath", savedCoverPath);
+            trackObj.put("addedAt", System.currentTimeMillis());
 
-            String js = String.format("javascript:window.onNativeDownloadComplete(true, '%s', '%s', '%s', '%s');",
-                    trackId, fileName.replace("'", "\\'"), artist.replace("'", "\\'"), dest.getAbsolutePath().replace("\\", "/"));
-            webView.evaluateJavascript(js, null);
+            JSONObject updatedLib = WebAppInterface.addTrackToLibrary(this, trackObj, targetPlaylistId);
+
+            runOnUiThread(() -> Toast.makeText(this, "✓ Importada: " + trackObj.optString("title"), Toast.LENGTH_SHORT).show());
+            webAppInterface.notifyDownloadFinished(true, trackObj, updatedLib, "");
 
         } catch (Exception e) {
-            Toast.makeText(this, "Erro ao importar: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            e.printStackTrace();
+            runOnUiThread(() -> Toast.makeText(this, "Erro ao importar: " + e.getMessage(), Toast.LENGTH_SHORT).show());
         }
     }
 
@@ -196,7 +261,8 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
     public void onPlaybackChanged(boolean isPlaying, int currentPosMs, int durationMs) {
         runOnUiThread(() -> {
             if (webView != null) {
-                String js = String.format("javascript:window.onNativePlaybackState(%b, %d, %d);", isPlaying, currentPosMs, durationMs);
+                String js = String.format("javascript:if(window.onNativePlaybackState){window.onNativePlaybackState(%b, %d, %d);}",
+                        isPlaying, currentPosMs, durationMs);
                 webView.evaluateJavascript(js, null);
             }
         });
@@ -206,7 +272,7 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
     public void onTrackEnded() {
         runOnUiThread(() -> {
             if (webView != null) {
-                webView.evaluateJavascript("javascript:window.playNext();", null);
+                webView.evaluateJavascript("javascript:if(window.onNativeTrackEnded){window.onNativeTrackEnded();}", null);
             }
         });
     }
@@ -215,7 +281,7 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
     public void onNextRequested() {
         runOnUiThread(() -> {
             if (webView != null) {
-                webView.evaluateJavascript("javascript:window.playNext();", null);
+                webView.evaluateJavascript("javascript:if(window.playNext){window.playNext();}", null);
             }
         });
     }
@@ -224,22 +290,29 @@ public class MainActivity extends AppCompatActivity implements MusicService.Play
     public void onPrevRequested() {
         runOnUiThread(() -> {
             if (webView != null) {
-                webView.evaluateJavascript("javascript:window.playPrev();", null);
+                webView.evaluateJavascript("javascript:if(window.playPrev){window.playPrev();}", null);
             }
         });
     }
 
     @Override
+    public void onPlaybackError(String message) {
+        runOnUiThread(() -> Toast.makeText(this, "Erro no player: " + message, Toast.LENGTH_SHORT).show());
+    }
+
+    @Override
     public void onBackPressed() {
-        // Se a barra lateral estiver aberta, fecha ela primeiro
-        webView.evaluateJavascript("javascript:(function(){ if(document.getElementById('sidebarDrawer').classList.contains('open')){ toggleSidebar(false); return true; } return false; })()", value -> {
-            if ("true".equals(value)) {
-                // Barra lateral fechada, não sai do app
-            } else {
-                // Move para segundo plano sem fechar para continuar a reprodução
-                moveTaskToBack(true);
-            }
-        });
+        if (webView != null) {
+            webView.evaluateJavascript(
+                    "javascript:(function(){ return window.handleAndroidBack ? window.handleAndroidBack() : false; })()",
+                    value -> {
+                        if (!"true".equals(value)) {
+                            moveTaskToBack(true);
+                        }
+                    });
+        } else {
+            moveTaskToBack(true);
+        }
     }
 
     @Override

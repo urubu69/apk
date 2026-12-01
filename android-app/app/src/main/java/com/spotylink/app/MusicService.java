@@ -9,16 +9,27 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.media.AudioAttributes;
-import android.media.MediaPlayer;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.support.v4.media.session.PlaybackStateCompat;
 
+import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 
 import java.io.File;
 
@@ -33,18 +44,23 @@ public class MusicService extends Service {
     public static final String ACTION_STOP = "com.spotylink.app.ACTION_STOP";
 
     private final IBinder binder = new LocalBinder();
-    private MediaPlayer mediaPlayer;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private ExoPlayer exoPlayer;
     private MediaSessionCompat mediaSession;
     private String currentTitle = "SpotyLink";
     private String currentArtist = "SpotyLink";
     private String currentPath = "";
+    private String currentCoverPath = "";
     private PlaybackListener listener;
+    private boolean hasStartedForeground = false;
 
     public interface PlaybackListener {
         void onPlaybackChanged(boolean isPlaying, int currentPosMs, int durationMs);
         void onTrackEnded();
         void onNextRequested();
         void onPrevRequested();
+        void onPlaybackError(String message);
     }
 
     public class LocalBinder extends Binder {
@@ -53,11 +69,96 @@ public class MusicService extends Service {
         }
     }
 
+    private final Runnable progressRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (exoPlayer != null) {
+                boolean playing = exoPlayer.isPlaying();
+                long pos = Math.max(0, exoPlayer.getCurrentPosition());
+                long dur = exoPlayer.getDuration();
+                if (dur == C.TIME_UNSET || dur < 0) dur = 0;
+
+                if (listener != null) {
+                    listener.onPlaybackChanged(playing, (int) pos, (int) dur);
+                }
+
+                if (playing) {
+                    mainHandler.postDelayed(this, 500);
+                }
+            }
+        }
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
         createNotificationChannel();
+        initExoPlayer();
+        initMediaSession();
+    }
 
+    private void initExoPlayer() {
+        DefaultHttpDataSource.Factory httpFactory = new DefaultHttpDataSource.Factory()
+                .setUserAgent("Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36")
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(15000)
+                .setReadTimeoutMs(15000);
+
+        DefaultDataSource.Factory dataSourceFactory = new DefaultDataSource.Factory(this, httpFactory);
+
+        AudioAttributes audioAttributes = new AudioAttributes.Builder()
+                .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                .setUsage(C.USAGE_MEDIA)
+                .build();
+
+        exoPlayer = new ExoPlayer.Builder(this)
+                .setMediaSourceFactory(new DefaultMediaSourceFactory(this).setDataSourceFactory(dataSourceFactory))
+                .setAudioAttributes(audioAttributes, true)
+                .setHandleAudioBecomingNoisy(true)
+                .setWakeMode(C.WAKE_MODE_NETWORK)
+                .build();
+
+        exoPlayer.addListener(new Player.Listener() {
+            @Override
+            public void onIsPlayingChanged(boolean isPlaying) {
+                updateMediaSession(isPlaying);
+                updateNotification(isPlaying);
+                notifyProgressNow();
+                mainHandler.removeCallbacks(progressRunnable);
+                if (isPlaying) {
+                    mainHandler.postDelayed(progressRunnable, 500);
+                }
+            }
+
+            @Override
+            public void onPlaybackStateChanged(int playbackState) {
+                if (playbackState == Player.STATE_READY) {
+                    updateMediaSession(exoPlayer.isPlaying());
+                    notifyProgressNow();
+                } else if (playbackState == Player.STATE_ENDED) {
+                    mainHandler.removeCallbacks(progressRunnable);
+                    updateMediaSession(false);
+                    updateNotification(false);
+                    if (listener != null) {
+                        listener.onTrackEnded();
+                    }
+                }
+            }
+
+            @Override
+            public void onPlayerError(@NonNull PlaybackException error) {
+                mainHandler.removeCallbacks(progressRunnable);
+                updateMediaSession(false);
+                updateNotification(false);
+                if (listener != null) {
+                    listener.onPlaybackChanged(false, 0, 0);
+                    listener.onPlaybackError(error.getMessage() != null ? error.getMessage() : "Falha ao reproduzir áudio");
+                }
+            }
+        });
+    }
+
+    private void initMediaSession() {
         mediaSession = new MediaSessionCompat(this, "SpotyLinkSession");
         mediaSession.setCallback(new MediaSessionCompat.Callback() {
             @Override
@@ -97,115 +198,137 @@ public class MusicService extends Service {
         this.listener = l;
     }
 
-    public void play(String path, String title, String artist) {
-        this.currentPath = path;
-        this.currentTitle = (title != null && !title.isEmpty()) ? title : "Música";
-        this.currentArtist = (artist != null && !artist.isEmpty()) ? artist : "SpotyLink";
-
-        try {
-            if (mediaPlayer != null) {
-                mediaPlayer.stop();
-                mediaPlayer.release();
-                mediaPlayer = null;
+    public void play(String path, String title, String artist, String coverPath) {
+        mainHandler.post(() -> {
+            if (path == null || path.trim().isEmpty()) {
+                if (listener != null) listener.onPlaybackError("Arquivo de áudio não encontrado");
+                return;
             }
 
-            mediaPlayer = new MediaPlayer();
-            mediaPlayer.setAudioAttributes(new AudioAttributes.Builder()
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .build());
+            this.currentPath = path.trim();
+            this.currentTitle = (title != null && !title.trim().isEmpty()) ? title.trim() : "Música";
+            this.currentArtist = (artist != null && !artist.trim().isEmpty()) ? artist.trim() : "SpotyLink";
+            this.currentCoverPath = (coverPath != null) ? coverPath.trim() : "";
 
-            if (path.startsWith("http://") || path.startsWith("https://")) {
-                mediaPlayer.setDataSource(path);
-            } else {
-                mediaPlayer.setDataSource(path);
-            }
+            try {
+                if (exoPlayer == null) {
+                    initExoPlayer();
+                }
 
-            mediaPlayer.setOnPreparedListener(mp -> {
-                mp.start();
+                Uri uri;
+                if (currentPath.startsWith("http://") || currentPath.startsWith("https://")
+                        || currentPath.startsWith("file://") || currentPath.startsWith("content://")) {
+                    uri = Uri.parse(currentPath);
+                } else {
+                    File f = new File(currentPath);
+                    if (!f.exists() || f.length() == 0) {
+                        if (listener != null) listener.onPlaybackError("Arquivo não encontrado no aparelho");
+                        return;
+                    }
+                    uri = Uri.fromFile(f);
+                }
+
+                exoPlayer.setMediaItem(MediaItem.fromUri(uri));
+                exoPlayer.prepare();
+                exoPlayer.play();
+
                 updateMediaSession(true);
-                startForeground(NOTIFICATION_ID, buildNotification(true));
+                updateNotification(true);
+            } catch (Exception e) {
+                e.printStackTrace();
                 if (listener != null) {
-                    listener.onPlaybackChanged(true, mp.getCurrentPosition(), mp.getDuration());
+                    listener.onPlaybackError("Erro ao reproduzir: " + e.getMessage());
                 }
-            });
+            }
+        });
+    }
 
-            mediaPlayer.setOnCompletionListener(mp -> {
-                updateMediaSession(false);
-                startForeground(NOTIFICATION_ID, buildNotification(false));
-                if (listener != null) {
-                    listener.onTrackEnded();
-                }
-            });
-
-            mediaPlayer.setOnErrorListener((mp, what, extra) -> {
-                stopPlayback();
-                return false;
-            });
-
-            mediaPlayer.prepareAsync();
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
+    public void play(String path, String title, String artist) {
+        play(path, title, artist, "");
     }
 
     public void pause() {
-        if (mediaPlayer != null && mediaPlayer.isPlaying()) {
-            mediaPlayer.pause();
-            updateMediaSession(false);
-            startForeground(NOTIFICATION_ID, buildNotification(false));
-            if (listener != null) {
-                listener.onPlaybackChanged(false, mediaPlayer.getCurrentPosition(), mediaPlayer.getDuration());
+        mainHandler.post(() -> {
+            if (exoPlayer != null && exoPlayer.isPlaying()) {
+                exoPlayer.pause();
             }
-        }
+        });
     }
 
     public void resume() {
-        if (mediaPlayer != null && !mediaPlayer.isPlaying()) {
-            mediaPlayer.start();
-            updateMediaSession(true);
-            startForeground(NOTIFICATION_ID, buildNotification(true));
-            if (listener != null) {
-                listener.onPlaybackChanged(true, mediaPlayer.getCurrentPosition(), mediaPlayer.getDuration());
+        mainHandler.post(() -> {
+            if (exoPlayer != null) {
+                if (exoPlayer.getPlaybackState() == Player.STATE_ENDED) {
+                    exoPlayer.seekTo(0);
+                }
+                exoPlayer.play();
             }
-        }
+        });
     }
 
     public void seekTo(int posMs) {
-        if (mediaPlayer != null) {
-            mediaPlayer.seekTo(posMs);
-            updateMediaSession(mediaPlayer.isPlaying());
-        }
-    }
-
-    public boolean isPlaying() {
-        return mediaPlayer != null && mediaPlayer.isPlaying();
-    }
-
-    public int getCurrentPosition() {
-        return mediaPlayer != null ? mediaPlayer.getCurrentPosition() : 0;
-    }
-
-    public int getDuration() {
-        return mediaPlayer != null ? mediaPlayer.getDuration() : 0;
+        mainHandler.post(() -> {
+            if (exoPlayer != null) {
+                exoPlayer.seekTo(Math.max(0, posMs));
+                updateMediaSession(exoPlayer.isPlaying());
+                notifyProgressNow();
+            }
+        });
     }
 
     public void stopPlayback() {
-        if (mediaPlayer != null) {
-            try {
-                mediaPlayer.stop();
-                mediaPlayer.release();
-            } catch (Exception ignored) {}
-            mediaPlayer = null;
+        mainHandler.post(() -> {
+            mainHandler.removeCallbacks(progressRunnable);
+            if (exoPlayer != null) {
+                exoPlayer.stop();
+                exoPlayer.clearMediaItems();
+            }
+            if (hasStartedForeground) {
+                stopForeground(true);
+                hasStartedForeground = false;
+            }
+            if (listener != null) {
+                listener.onPlaybackChanged(false, 0, 0);
+            }
+        });
+    }
+
+    private void notifyProgressNow() {
+        if (exoPlayer != null && listener != null) {
+            long pos = Math.max(0, exoPlayer.getCurrentPosition());
+            long dur = exoPlayer.getDuration();
+            if (dur == C.TIME_UNSET || dur < 0) dur = 0;
+            listener.onPlaybackChanged(exoPlayer.isPlaying(), (int) pos, (int) dur);
         }
-        stopForeground(true);
-        if (listener != null) {
-            listener.onPlaybackChanged(false, 0, 0);
-        }
+    }
+
+    private Bitmap loadCoverBitmap() {
+        try {
+            if (currentCoverPath != null && !currentCoverPath.isEmpty()) {
+                String clean = currentCoverPath.startsWith("file://") ? currentCoverPath.substring(7) : currentCoverPath;
+                File f = new File(clean);
+                if (f.exists() && f.length() > 0) {
+                    Bitmap bmp = BitmapFactory.decodeFile(f.getAbsolutePath());
+                    if (bmp != null) return bmp;
+                }
+            }
+        } catch (Exception ignored) {}
+        try {
+            return BitmapFactory.decodeResource(getResources(), R.drawable.ic_launcher);
+        } catch (Exception ignored) {}
+        return null;
     }
 
     private void updateMediaSession(boolean isPlaying) {
         if (mediaSession == null) return;
+
+        long pos = 0;
+        long dur = 0;
+        if (exoPlayer != null) {
+            pos = Math.max(0, exoPlayer.getCurrentPosition());
+            long d = exoPlayer.getDuration();
+            if (d != C.TIME_UNSET && d > 0) dur = d;
+        }
 
         PlaybackStateCompat.Builder stateBuilder = new PlaybackStateCompat.Builder()
                 .setActions(PlaybackStateCompat.ACTION_PLAY |
@@ -214,17 +337,37 @@ public class MusicService extends Service {
                         PlaybackStateCompat.ACTION_SKIP_TO_NEXT |
                         PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS |
                         PlaybackStateCompat.ACTION_SEEK_TO)
-                .setState(isPlaying ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED,
-                        mediaPlayer != null ? mediaPlayer.getCurrentPosition() : 0, 1.0f);
+                .setState(isPlaying ? PlaybackStateCompat.STATE_PLAYING : PlaybackStateCompat.STATE_PAUSED, pos, 1.0f);
 
         mediaSession.setPlaybackState(stateBuilder.build());
 
         MediaMetadataCompat.Builder metaBuilder = new MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, currentTitle)
                 .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, currentArtist)
-                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, mediaPlayer != null ? mediaPlayer.getDuration() : 0);
+                .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, dur);
+
+        Bitmap art = loadCoverBitmap();
+        if (art != null) {
+            metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art);
+        }
 
         mediaSession.setMetadata(metaBuilder.build());
+    }
+
+    private void updateNotification(boolean isPlaying) {
+        Notification notification = buildNotification(isPlaying);
+        if (!hasStartedForeground) {
+            try {
+                startForeground(NOTIFICATION_ID, notification);
+                hasStartedForeground = true;
+            } catch (Exception e) {
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.notify(NOTIFICATION_ID, notification);
+            }
+        } else {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIFICATION_ID, notification);
+        }
     }
 
     private Notification buildNotification(boolean isPlaying) {
@@ -246,7 +389,7 @@ public class MusicService extends Service {
 
         int playIcon = isPlaying ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play;
 
-        return new NotificationCompat.Builder(this, CHANNEL_ID)
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setContentTitle(currentTitle)
                 .setContentText(currentArtist)
                 .setSmallIcon(R.drawable.ic_notification)
@@ -258,8 +401,14 @@ public class MusicService extends Service {
                 .addAction(android.R.drawable.ic_media_next, "Próxima", nextIntent)
                 .setStyle(new androidx.media.app.NotificationCompat.MediaStyle()
                         .setMediaSession(mediaSession.getSessionToken())
-                        .setShowActionsInCompactView(0, 1, 2))
-                .build();
+                        .setShowActionsInCompactView(0, 1, 2));
+
+        Bitmap art = loadCoverBitmap();
+        if (art != null) {
+            builder.setLargeIcon(art);
+        }
+
+        return builder.build();
     }
 
     private void createNotificationChannel() {
@@ -306,7 +455,11 @@ public class MusicService extends Service {
 
     @Override
     public void onDestroy() {
-        stopPlayback();
+        mainHandler.removeCallbacks(progressRunnable);
+        if (exoPlayer != null) {
+            exoPlayer.release();
+            exoPlayer = null;
+        }
         if (mediaSession != null) {
             mediaSession.release();
         }

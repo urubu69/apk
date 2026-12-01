@@ -60,18 +60,18 @@ jobs:
       - name: Criar Release com Link Direto do APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.4
-          name: "SpotyLink v1.0.4 (Correção Download SoundCloud e Fallback de Áudio)"
+          tag_name: v2.0.0
+          name: "SpotyLink v2.0.0 (Reconstrução Completa - Player ExoPlayer e Playlists na Tela Inicial)"
           body: |
-            🎵 **SpotyLink v1.0.4 para Android (Nativo)**
-            - 🛠️ **Correção SoundCloud**: Suporte total a links móveis (`m.soundcloud.com`) e remoção automática de parâmetros de sistema (`in_system_playlist`).
-            - 🚀 **Fallback de Áudio Resiliente**: Se a conversão pós-processamento falhar, o app preserva e reproduz diretamente o formato nativo (`AAC / M4A`, `MP3`), garantindo que nenhum download seja perdido.
-            - 🔎 **Busca Online e Streaming**: Pesquisa por músicas/artistas com pré-escuta (`▶ Ouvir`) sem precisar baixar.
-            - 📥 **Download Offline**: Botão dedicado para salvar na biblioteca.
-            - 📁 **Importação de MP3 do Celular**.
-            - 🔒 **Toca em Segundo Plano** com tela bloqueada.
+            🎵 **SpotyLink v2.0.0 para Android (Nativo - Edição Completa)**
+            - 🏠 **Tela Inicial com Todas as Playlists**: Exibe a pasta padrão **Download** e todas as suas playlists criadas logo ao abrir o app; clique em qualquer playlist para abri-la diretamente.
+            - 📥 **Download Confiável e Persistente**: Músicas baixadas por link (**SoundCloud**, **YouTube**, **Spotify**) ou pela busca online agora são salvas direto na pasta **Download** com recuperação automática e capa offline.
+            - ➕ **Adicionar de Download para Suas Playlists**: Botão dedicado dentro de qualquer playlist criada (`＋ Adicionar músicas de Download`) e opção rápida `➕` em cada faixa.
+            - 🎧 **Novo Player Nativo ExoPlayer (Media3)**: Reproduz todos os formatos (`.mp3`, `.m4a`, `.opus`, `.webm`, `.wav`, `.flac`) e streaming online (incluindo HLS `.m3u8` do SoundCloud) com barra de progresso interativa, modo aleatório, repetir e tela bloqueada.
+            - 🔎 **Busca Online YouTube e SoundCloud**: Alterne entre YouTube e SoundCloud, faça pré-escuta online (`▶ Ouvir`) e baixe apenas o que quiser (`📥 Baixar`).
+            - 📁 **Importação Múltipla**: Selecione várias músicas do celular de uma só vez.
             
-            👉 **Clique em `SpotyLink.apk` abaixo para baixar e atualizar no seu celular!**
+            👉 **Clique em `SpotyLink.apk` abaixo para baixar e instalar!**
           files: SpotyLink.apk
           draft: false
           prerelease: false
